@@ -1,39 +1,62 @@
-import os
-from speaker import speak
+import shutil
+import subprocess
 import webbrowser
 import datetime
-import random
+import os
+from speaker import speak
+from config import SEARCH_DIRS  # ← fix: was missing, caused crash
 
-responses = [
-    "Opening Spotify",
-    "Alright, launching Spotify",
-    "Got it, opening Spotify",
-    "Here you go, Spotify is opening"
-]
+SYSTEM_APPS = {
+    "calculator": "calc.exe",
+    "calc": "calc.exe",
+    "edge": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+    "notepad": "notepad.exe",
+    "paint": "mspaint.exe",
+    "taskmgr": "taskmgr.exe",
+    "task manager": "taskmgr.exe",
+}
+
+def find_app(app_name):
+    if app_name.lower() in SYSTEM_APPS:
+        return SYSTEM_APPS[app_name.lower()]
+
+    found = shutil.which(app_name)
+    if found:
+        return found
+
+    for directory in SEARCH_DIRS:
+        for root, dirs, files in os.walk(directory):
+            for file in files:
+                if file.lower() == f"{app_name.lower()}.exe":
+                    return os.path.join(root, file)
+    return None
+
+def open_app(app_name):
+    path = find_app(app_name)
+    if path:
+        subprocess.Popen([path])
+        speak(f"Opening {app_name}")
+    else:
+        speak(f"Sorry, I couldn't find {app_name}")
+
+def search_web(query):                          # ← new
+    url = f"https://www.google.com/search?q={query.replace(' ', '+')}"
+    webbrowser.open(url)
+    speak(f"Searching for {query}")
 
 def execute(action):
-    if action == "open_spotify":
-        speak(random.choice(responses))
-        os.startfile(r"C:\Users\Pawan\AppData\Roaming\Spotify\Spotify.exe")
+    command, value = action
 
-    elif action == "open_vscode":
-        speak("Opening VS Code")
-        os.startfile(r"C:\Users\Pawan\AppData\Local\Programs\Microsoft VS Code\Code.exe")
+    if command == "open_app":
+        open_app(value)
 
-    elif action == "open_youtube":
-        speak("Opening YouTube")
-        webbrowser.open("https://www.youtube.com")
-
-    elif action == "open_google":
-        speak("Opening Google")
-        webbrowser.open("https://www.google.com")
-
-    elif action == "tell_time":
-        time = datetime.datetime.now().strftime("%H:%M")
+    elif command == "tell_time":
+        time = datetime.datetime.now().strftime("%I:%M %p")
         speak(f"The time is {time}")
 
-    elif action == "unknown_command":
-        speak("Sorry, I don't know that command")
+    elif command == "tell_date":                # ← new
+        date = datetime.datetime.now().strftime("%A, %B %d %Y")
+        speak(f"Today is {date}")
 
-    elif action is None:
-        pass    
+    elif command == "search_web":               # ← new
+        search_web(value)

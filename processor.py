@@ -1,22 +1,23 @@
 def process(command):
-    if "jarvis" in command:
+    command = command.replace("jarvis", "").strip()
+    parts = command.split("and")
+    actions = []
 
-        if "open" in command and "spotify" in command:
-            return "open_spotify"
+    for part in parts:
+        cleaned = part.strip()
 
-        elif "open" in command and ("vs code" in command or "code" in command):
-            return "open_vscode"
-        
-        elif "open" in command and "youtube" in command:
-            return "open_youtube"
+        if "open" in cleaned:
+            app_name = cleaned.replace("open", "").strip()
+            actions.append(("open_app", app_name))
 
-        elif "open" in command and "google" in command:
-            return "open_google"
+        elif "time" in cleaned:
+            actions.append(("tell_time", None))
 
-        elif any(word in ["time"] for word in command.split()):
-            return "tell_time"
+        elif "date" in cleaned or "day" in cleaned:   # ← new
+            actions.append(("tell_date", None))
 
-        else:
-            return "unknown_command"
+        elif "search" in cleaned or "google" in cleaned:  # ← new
+            query = cleaned.replace("search", "").replace("google", "").strip()
+            actions.append(("search_web", query))
 
-    return None
+    return actions
