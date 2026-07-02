@@ -1,11 +1,11 @@
 from brain import think
 
 def process(command):
-    # Send command to Gemini brain
+    # Send command to Groq brain
     response = think(command)
     print("Brain:", response)
 
-    # Check if Gemini returned a system command
+    # Check if the brain returned a system command
     if response.startswith("COMMAND:"):
         parts = response.split(":")
         action = parts[1].strip()

@@ -127,5 +127,5 @@ def execute(action):
         speak(f"The time is {time}")
 
     elif command == "speak":
-        # Gemini's conversational response — just speak it
+        # The brain's conversational response — just speak it
         speak(value)

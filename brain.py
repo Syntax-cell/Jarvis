@@ -1,8 +1,9 @@
-from google import genai
-from google.genai import types
-from config import GEMINI_API_KEY
+from groq import Groq
+from config import GROQ_API_KEY
 
-client = genai.Client(api_key=GEMINI_API_KEY)
+client = Groq(api_key=GROQ_API_KEY)
+
+MODEL = "llama-3.3-70b-versatile"
 
 SYSTEM_PROMPT = """
 You are Jarvis, a personal AI assistant.
@@ -16,24 +17,20 @@ Examples:
 - How are you → reply naturally
 """
 
-history = []
- 
+history = [
+    {"role": "system", "content": SYSTEM_PROMPT}
+]
+
+
 def think(user_input):
-    history.append(
-        types.Content(role="user", parts=[types.Part(text=user_input)])
+    history.append({"role": "user", "content": user_input})
+
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=history,
+        max_tokens=200,
     )
 
-    response = client.models.generate_content(
-       model="gemini-2.0-flash-lite",
-        contents=history,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            max_output_tokens=200,
-        )
-    )
-
-    reply = response.text.strip()
-    history.append(
-        types.Content(role="model", parts=[types.Part(text=reply)])
-    )
+    reply = response.choices[0].message.content.strip()
+    history.append({"role": "assistant", "content": reply})
     return reply
