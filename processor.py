@@ -1,23 +1,16 @@
+from brain import think
+
 def process(command):
-    command = command.replace("jarvis", "").strip()
-    parts = command.split("and")
-    actions = []
+    # Send command to Gemini brain
+    response = think(command)
+    print("Brain:", response)
 
-    for part in parts:
-        cleaned = part.strip()
+    # Check if Gemini returned a system command
+    if response.startswith("COMMAND:"):
+        parts = response.split(":")
+        action = parts[1].strip()
+        value = parts[2].strip() if len(parts) > 2 else None
+        return [(action, value)]
 
-        if "open" in cleaned:
-            app_name = cleaned.replace("open", "").strip()
-            actions.append(("open_app", app_name))
-
-        elif "time" in cleaned:
-            actions.append(("tell_time", None))
-
-        elif "date" in cleaned or "day" in cleaned:   # ← new
-            actions.append(("tell_date", None))
-
-        elif "search" in cleaned or "google" in cleaned:  # ← new
-            query = cleaned.replace("search", "").replace("google", "").strip()
-            actions.append(("search_web", query))
-
-    return actions
+    # Otherwise it's a conversational response — speak it
+    return [("speak", response)]  

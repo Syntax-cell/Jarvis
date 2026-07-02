@@ -1,4 +1,7 @@
 import os
+from dotenv import load_dotenv
+
+load_dotenv()
 
 # Directories Jarvis will search for apps
 SEARCH_DIRS = [
@@ -7,3 +10,5 @@ SEARCH_DIRS = [
     os.path.expanduser("~\\AppData\\Local"),
     os.path.expanduser("~\\AppData\\Roaming"),
 ]
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
