@@ -3,6 +3,9 @@ import subprocess
 import webbrowser
 import datetime
 import os
+import time
+import ctypes
+from ctypes import wintypes
 from speaker import speak
 
 # Known websites
@@ -24,6 +27,7 @@ APP_ALIASES = {
     "chatgpt": "https://www.chatgpt.com",
     "vs code": "code",
     "vscode": "code",
+    "visual studio code": "code",
     "ms edge": "msedge",
     "google chrome": "chrome",
     "brave browser": "brave",
@@ -41,6 +45,45 @@ SYSTEM_APPS = {
     "msedge": r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
 }
 
+# Microsoft Store / UWP apps — these aren't .exe files, they're launched via
+# their AppUserModelID (AUMID) through the shell AppsFolder. Get an app's AUMID
+# with PowerShell: `Get-StartApps | Where-Object { $_.Name -match 'apple' }`.
+STORE_APPS = {
+    "apple music": "AppleInc.AppleMusicWin_nzyj5cx40ttqa!App",
+    "whatsapp": "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App",
+    "chatgpt": "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0!ChatGPT",
+    "outlook": "Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookforWindows",
+    "microsoft teams": "MSTeams_8wekyb3d8bbwe!MSTeams",
+    "photos": "Microsoft.Windows.Photos_8wekyb3d8bbwe!App",
+    "media player": "Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic",
+    "snipping tool": "Microsoft.ScreenSketch_8wekyb3d8bbwe!App",
+    "weather": "Microsoft.BingWeather_8wekyb3d8bbwe!App",
+    "microsoft store": "Microsoft.WindowsStore_8wekyb3d8bbwe!App",
+    "terminal": "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App",
+    "xbox": "Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App",
+}
+
+def _first_existing(*paths):
+    """Return the first path that exists on disk, or None."""
+    for p in paths:
+        if p and os.path.exists(p):
+            return p
+    return None
+
+
+# Apps with well-known install locations that the generic .exe scan misses or
+# resolves too ambiguously. "code" for example is a substring of many exe names
+# and VS Code lives under a per-user AppData path the scan is slow to reach.
+KNOWN_APPS = {}
+_VSCODE = _first_existing(
+    os.path.expanduser(r"~\AppData\Local\Programs\Microsoft VS Code\Code.exe"),
+    r"C:\Program Files\Microsoft VS Code\Code.exe",
+    r"C:\Program Files (x86)\Microsoft VS Code\Code.exe",
+)
+if _VSCODE:
+    for _name in ("code", "vs code", "vscode", "visual studio code"):
+        KNOWN_APPS[_name] = _VSCODE
+
 # All locations to scan for .exe files
 SEARCH_DIRS = [
     os.environ.get("PROGRAMFILES", "C:\\Program Files"),
@@ -53,6 +96,39 @@ SEARCH_DIRS = [
     "D:\\Program Files (x86)",
 ]
 
+def normalize(name):
+    """Reduce a name to lowercase alphanumerics only, so 'Apple Music',
+    'apple-music', and 'apple_music' (the brain often snake_cases values)
+    all compare equal."""
+    return "".join(c for c in name.lower() if c.isalnum())
+
+
+def fuzzy_lookup(query, mapping):
+    """Find query in mapping. Tries an exact normalized match across all keys
+    first, then falls back to partial substring matching (either direction).
+    Returns the matched value, or None if nothing matches."""
+    q = normalize(query)
+    if not q:
+        return None
+    # Pass 1: exact normalized match (checked across every key before partials)
+    for key, value in mapping.items():
+        if normalize(key) == q:
+            return value
+    # Pass 2: partial substring match in either direction
+    for key, value in mapping.items():
+        k = normalize(key)
+        if q in k or k in q:
+            return value
+    return None
+
+
+def launch_store_app(app_user_model_id):
+    """Launch a Microsoft Store / UWP app by its AppUserModelID.
+    Returns True if the launch command succeeded."""
+    result = os.system(f'start "" shell:AppsFolder\\{app_user_model_id}')
+    return result == 0
+
+
 def find_app(app_name):
     # Normalize — remove spaces, check aliases
     app_name = app_name.lower().strip()
@@ -63,12 +139,17 @@ def find_app(app_name):
     if app_name in SYSTEM_APPS:
         return SYSTEM_APPS[app_name]
 
+    # Step 0b: Check known-location apps (e.g. VS Code)
+    if app_name in KNOWN_APPS:
+        return KNOWN_APPS[app_name]
+
     # Step 1: Check PATH
     found = shutil.which(app_name)
     if found:
         return found
 
-    # Step 2: Scan directories — match by exe name OR folder name
+    # Step 2: Scan directories — fuzzy match by exe name OR folder name
+    target = normalize(app_name)
     for directory in SEARCH_DIRS:
         if not os.path.exists(directory):
             continue
@@ -77,36 +158,342 @@ def find_app(app_name):
                 if not file.endswith(".exe"):
                     continue
                 # Match exact exe name OR app name anywhere in exe name
-                file_lower = file.lower().replace(".exe", "")
-                if file_lower == app_name or app_name in file_lower:
+                file_norm = normalize(file.replace(".exe", ""))
+                if file_norm == target or target in file_norm:
                     return os.path.join(root, file)
 
     return None
 
+# Flip to True to trace window detection/focus decisions on the console.
+# Off by default — the per-window tracing measurably slows every scan.
+FOCUS_DEBUG = False
+
+# Win32 constants
+_SW_HIDE = 0
+_SW_SHOWNORMAL = 1
+_SW_SHOW = 5
+_SW_MINIMIZE = 6
+_SW_RESTORE = 9
+_VK_MENU = 0x12  # ALT
+_KEYEVENTF_KEYUP = 0x0002
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+_user32 = ctypes.windll.user32
+_kernel32 = ctypes.windll.kernel32
+
+# Declaring argtypes/restypes matters on 64-bit Windows: HWND is a 64-bit
+# pointer, and without this ctypes marshals handles as 32-bit ints and can
+# silently truncate them, so ShowWindow/SetForegroundWindow act on a bogus
+# handle and appear to "do nothing".
+_user32.EnumWindows.argtypes = [ctypes.c_void_p, wintypes.LPARAM]
+_user32.EnumWindows.restype = wintypes.BOOL
+_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+_user32.IsWindowVisible.restype = wintypes.BOOL
+_user32.IsIconic.argtypes = [wintypes.HWND]
+_user32.IsIconic.restype = wintypes.BOOL
+_user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+_user32.GetWindowTextLengthW.restype = ctypes.c_int
+_user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+_user32.GetWindowTextW.restype = ctypes.c_int
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.ShowWindow.restype = wintypes.BOOL
+_user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+_user32.SetForegroundWindow.restype = wintypes.BOOL
+_user32.BringWindowToTop.argtypes = [wintypes.HWND]
+_user32.BringWindowToTop.restype = wintypes.BOOL
+_user32.SetActiveWindow.argtypes = [wintypes.HWND]
+_user32.SetActiveWindow.restype = wintypes.HWND
+_user32.GetForegroundWindow.restype = wintypes.HWND
+_user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+_user32.AttachThreadInput.restype = wintypes.BOOL
+_user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_void_p]
+_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+_kernel32.OpenProcess.restype = wintypes.HANDLE
+_kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+]
+_kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+_kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+_EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+def _dbg(msg):
+    if FOCUS_DEBUG:
+        print(f"[focus] {msg}")
+
+
+# Resolving a window's process name costs an OpenProcess + QueryFullProcessImageNameW
+# syscall pair, and it dominates a scan when many windows are open. hwnds and their
+# owning process are stable across the brief window in which we search repeatedly
+# (open_app -> focus_running_window, retries, back-to-back commands), so memoize the
+# result for a couple of seconds. Bounded by clearing when it grows large.
+_PROC_NAME_CACHE = {}          # hwnd -> (name, expiry_monotonic)
+_PROC_CACHE_TTL = 2.0          # seconds
+_PROC_CACHE_MAX = 256
+
+
+def _resolve_proc_name(hwnd):
+    pid = wintypes.DWORD()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if not pid.value:
+        return ""
+    handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(32768)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return os.path.splitext(os.path.basename(buf.value))[0]
+    finally:
+        _kernel32.CloseHandle(handle)
+    return ""
+
+
+def _proc_name_for_hwnd(hwnd):
+    now = time.monotonic()
+    cached = _PROC_NAME_CACHE.get(hwnd)
+    if cached and cached[1] > now:
+        return cached[0]
+    name = _resolve_proc_name(hwnd)
+    if len(_PROC_NAME_CACHE) >= _PROC_CACHE_MAX:
+        _PROC_NAME_CACHE.clear()
+    _PROC_NAME_CACHE[hwnd] = (name, now + _PROC_CACHE_TTL)
+    return name
+
+
+def _force_foreground(hwnd):
+    """Bring hwnd to the foreground, defeating Windows' foreground-lock as best
+    we can. Returns True if hwnd ended up as the foreground window."""
+    fg = _user32.GetForegroundWindow()
+    if fg == hwnd:
+        return True
+
+    target_thread = _user32.GetWindowThreadProcessId(hwnd, None)
+    fg_thread = _user32.GetWindowThreadProcessId(fg, None) if fg else 0
+
+    # Nudging the ALT key makes Windows treat our process as having received
+    # input, which relaxes the SetForegroundWindow restriction.
+    _user32.keybd_event(_VK_MENU, 0, 0, None)
+    _user32.keybd_event(_VK_MENU, 0, _KEYEVENTF_KEYUP, None)
+
+    attached = False
+    if fg_thread and target_thread and fg_thread != target_thread:
+        attached = bool(_user32.AttachThreadInput(fg_thread, target_thread, True))
+
+    # SetForegroundWindow (with thread-input attached) both raises and activates
+    # the window, so it's all we need. BringWindowToTop was previously called
+    # here too, but on a UWP target it can block ~100ms+ while the app processes
+    # activation — and it's redundant once SetForegroundWindow succeeds.
+    _user32.SetActiveWindow(hwnd)
+    sfw = _user32.SetForegroundWindow(hwnd)
+
+    if attached:
+        _user32.AttachThreadInput(fg_thread, target_thread, False)
+
+    ok = _user32.GetForegroundWindow() == hwnd
+    if FOCUS_DEBUG:
+        _dbg(f"SetForegroundWindow -> {sfw}, foreground now {'OK' if ok else 'NOT SET'}")
+    return ok
+
+
+# Generic window titles that UWP/XAML host processes spawn alongside the real
+# app window. Windows creates these under the SAME process as the app (e.g.
+# Apple Music has both a 'PopupHost' helper and the real 'Apple Music' window),
+# so matching on the process alone can grab the wrong one. Titles are stored
+# normalized (lowercase, alphanumerics only) to compare against normalize().
+_GENERIC_UWP_TITLES = {
+    "popuphost",
+    "applicationframehost",
+    "xamlexplorerhostislandwindow",
+    "directcompositiontooltip",
+    "coreinput",
+    "msctfimeui",
+}
+
+
+def _find_app_window(app_name, exe_path=None):
+    """Enumerate visible top-level windows and return the hwnd of the BEST
+    match for app_name, or None if nothing matches. Shared by
+    focus_running_window and minimize_app so both use identical matching.
+
+    Every candidate window is scored rather than taking the first hit: a window
+    whose *title* names the app is preferred over one that merely shares a
+    matching process, and generic UWP host windows (PopupHost,
+    ApplicationFrameHost, ...) are demoted so the real window wins even when
+    both live under the same process.
+
+    Uses the Win32 API directly via ctypes so no extra dependency is needed.
+    """
+    target = normalize(app_name)
+    exe_target = None
+    if exe_path:
+        exe_target = normalize(os.path.splitext(os.path.basename(exe_path))[0])
+    # Significant words of the spoken app name, used for UWP/Store apps whose
+    # visible window is owned by ApplicationFrameHost.exe (so the process name
+    # is useless) and only the title identifies them, e.g. "Apple Music".
+    tokens = [t for t in (normalize(w) for w in app_name.split()) if len(t) >= 3]
+    if FOCUS_DEBUG:
+        _dbg(f"searching for app_name={app_name!r} target={target!r} "
+             f"exe_target={exe_target!r} tokens={tokens}")
+
+    candidates = []  # list of (score, hwnd, raw_title, reason)
+
+    def _callback(hwnd, _lparam):
+        if not _user32.IsWindowVisible(hwnd):
+            return True
+        length = _user32.GetWindowTextLengthW(hwnd)
+        if not length:  # windows with no title are almost never the app's main window
+            return True
+        title_buf = ctypes.create_unicode_buffer(length + 1)
+        _user32.GetWindowTextW(hwnd, title_buf, length + 1)
+        title = normalize(title_buf.value)
+
+        is_generic = title in _GENERIC_UWP_TITLES
+        # The title naming the app is the strongest signal — it points at the
+        # real window, not a same-process helper.
+        title_match = bool(
+            (target and title and target in title)
+            or (tokens and title and all(t in title for t in tokens))
+        )
+
+        # Fast path: a real, app-named window (not a generic UWP host). This is
+        # the best possible match, so stop scanning immediately — and skip the
+        # costly process-name lookup entirely, since the title already decided it.
+        if title_match and not is_generic:
+            candidates.append((100, hwnd, title_buf.value, "title"))
+            return False  # halt EnumWindows — nothing can outrank this
+
+        # Slow path: fall back to the owning process name (exe / substring) and
+        # the token-based UWP heuristic. Only here do we pay for _proc_name_for_hwnd.
+        proc = normalize(_proc_name_for_hwnd(hwnd))
+        score = 0
+        reason = ""
+        if title_match:
+            score, reason = 100, "title"
+        elif exe_target and proc == exe_target:
+            score, reason = 40, "exe-name"
+        elif target and proc and (target in proc or proc in target):
+            score, reason = 30, "proc-substring"
+        elif tokens and all((t in proc or t in title) for t in tokens):
+            score, reason = 20, "token-match"
+
+        # Demote generic UWP host windows so a real, app-named window outranks
+        # them even when they share the same matching process.
+        if reason and is_generic:
+            score -= 100
+            reason += "+generic-title"
+
+        if reason:
+            candidates.append((score, hwnd, title_buf.value, reason))
+        return True  # keep scanning — a stronger candidate may still appear
+
+    try:
+        _user32.EnumWindows(_EnumWindowsProc(_callback), 0)
+    except Exception as e:
+        print(f"Window focus scan failed: {e}")
+        return None
+
+    if not candidates:
+        if FOCUS_DEBUG:
+            _dbg("no matching running window found")
+        return None
+
+    # Highest score wins; enumeration order breaks ties (stable sort).
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    score, hwnd, raw_title, reason = candidates[0]
+    if FOCUS_DEBUG:
+        _dbg(f"chose hwnd={hwnd} title={raw_title!r} via={reason} score={score} "
+             f"from {len(candidates)} candidate(s)")
+    return hwnd
+
+
+def focus_running_window(app_name, exe_path=None):
+    """Look for a visible top-level window belonging to an already-running
+    instance of the app and, if found, restore (un-minimize) and bring it to
+    the foreground. Returns True if a matching window was found and restored
+    (regardless of whether Windows granted the foreground swap)."""
+    hwnd = _find_app_window(app_name, exe_path)
+    if not hwnd:
+        return False
+
+    # Restore if minimized, otherwise make sure it's shown normally. The
+    # ShowWindow un-minimize animation (~25ms) is the single biggest cost in a
+    # focus and is OS/DWM-bound — unavoidable when the window was minimized.
+    was_iconic = bool(_user32.IsIconic(hwnd))
+    _user32.ShowWindow(hwnd, _SW_RESTORE if was_iconic else _SW_SHOW)
+
+    ok = _force_foreground(hwnd)
+    # Only fall back to the heavier minimize→restore cycle when the window
+    # wasn't already just un-minimized (that path already forced a fresh
+    # activation) and foreground still wasn't granted. Skipping it in the common
+    # case avoids a second ~45ms of animation plus a visible flicker.
+    if not ok and not was_iconic:
+        _user32.ShowWindow(hwnd, _SW_MINIMIZE)
+        _user32.ShowWindow(hwnd, _SW_RESTORE)
+        _force_foreground(hwnd)
+
+    return True
+
+
+def minimize_app(app_name):
+    """Find the running window for app_name (same matching as focus) and
+    minimize it. Returns True if a matching window was found."""
+    hwnd = _find_app_window(app_name)
+    if not hwnd:
+        speak(f"Sorry Sir, I don't see {app_name} running.")
+        return False
+
+    if _user32.IsIconic(hwnd):
+        return True  # already minimized — nothing to do
+
+    _user32.ShowWindow(hwnd, _SW_MINIMIZE)
+    return True
+
+
 def open_app(app_name):
     app_name_clean = app_name.lower().strip()
 
-    # Normalize aliases first
-    if app_name_clean in APP_ALIASES:
-        app_name_clean = APP_ALIASES[app_name_clean]
+    # Normalize aliases first (fuzzy)
+    alias = fuzzy_lookup(app_name_clean, APP_ALIASES)
+    if alias:
+        app_name_clean = alias
 
-    # Check websites dictionary
-    if app_name_clean in WEBSITES:
-        speak(f"Opening {app_name}")
-        webbrowser.open(WEBSITES[app_name_clean])
+    # Check websites dictionary (fuzzy). Open silently on success — the
+    # browser launches instantly and a TTS confirmation only lags behind.
+    website = fuzzy_lookup(app_name_clean, WEBSITES)
+    if website:
+        webbrowser.open(website)
         return
+
+    # Check Microsoft Store / UWP apps (fuzzy). If the launch fails, fall
+    # through to the .exe scan below rather than giving up.
+    aumid = fuzzy_lookup(app_name_clean, STORE_APPS)
+    if aumid:
+        # If it's already running (possibly minimized), focus it. Re-launching
+        # a UWP app via its AUMID does NOT reliably restore a minimized window,
+        # so we must bring the existing window forward ourselves first.
+        if focus_running_window(app_name_clean):
+            return
+        if launch_store_app(aumid):
+            return
 
     # Try finding the exe
     path = find_app(app_name_clean)
     if path:
+        # If it's already running (possibly minimized), just bring it forward
+        # rather than spawning a second instance.
+        if focus_running_window(app_name_clean, path):
+            return
         subprocess.Popen([path])
-        speak(f"Opening {app_name}")
         return
 
     # Only open in browser if it sounds like a website
     website_keywords = ["gpt", "ai", "web", "site", "online"]
     if any(word in app_name_clean for word in website_keywords):
-        speak(f"Opening {app_name} in browser")
         webbrowser.open(f"https://www.{app_name_clean.replace(' ', '')}.com")
         return
 
@@ -121,6 +508,12 @@ def execute(action):
             speak("Sorry Sir, I didn't catch that.")
             return
         open_app(value)
+
+    elif command == "minimize_app":
+        if not value or len(value) < 3:
+            speak("Sorry Sir, I didn't catch that.")
+            return
+        minimize_app(value)
 
     elif command == "tell_time":
         time = datetime.datetime.now().strftime("%H:%M")
