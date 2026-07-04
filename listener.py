@@ -15,6 +15,14 @@ recognizer.non_speaking_duration = 0.3
 # Bound the Google network call so a flaky connection can't hang the main loop.
 recognizer.operation_timeout = 10
 
+# Hard cap on how long ONE phrase may run before listen() stops and returns what
+# it has. This is a safety net, NOT the normal end-of-phrase mechanism — that's
+# pause_threshold above, which commits once you actually stop talking. Kept
+# generous (15s) so a long, continuously-spoken command is never truncated
+# mid-word; at ~150 wpm that's roughly 35+ words in a single breath, so in
+# practice this cap almost never bites.
+PHRASE_TIME_LIMIT = 15
+
 
 def calibrate():
     # A longer sample gives a more stable ambient-noise floor than the old 2s.
@@ -34,15 +42,31 @@ def calibrate():
           f"(adaptive)")
 
 
-def listen():
+def listen(timeout=None):
+    """Capture one spoken phrase and return the recognized lowercase text.
+
+    Args:
+        timeout: max seconds to wait for speech to *start* before giving up.
+            None (default) blocks until someone speaks. Conversation mode passes
+            a value so a stretch of silence ends the follow-up window.
+
+    Returns:
+        - the recognized command (non-empty str) on success
+        - "" when audio was captured but not understood, or on a mic/API error
+        - None when `timeout` elapsed with no speech (silence). Only possible
+          when `timeout` is set; lets the caller detect inactivity.
+    """
     try:
         with sr.Microphone() as source:
             print("Listening...")
-            # phrase_time_limit is the hard cap on one phrase's length. Kept
-            # generous (15s) so a long command isn't truncated mid-word; the
-            # short pause_threshold above is what actually ends normal phrases
-            # quickly, so this cap almost never bites.
-            audio = recognizer.listen(source, phrase_time_limit=15)
+            # PHRASE_TIME_LIMIT is the hard cap on one phrase's length; the short
+            # pause_threshold above is what actually ends normal phrases quickly,
+            # so this cap almost never bites (see its definition for details).
+            audio = recognizer.listen(
+                source, timeout=timeout, phrase_time_limit=PHRASE_TIME_LIMIT
+            )
+    except sr.WaitTimeoutError:
+        return None  # silence — no phrase began within `timeout`
     except Exception as e:
         print(f"Microphone error: {e}")
         return ""

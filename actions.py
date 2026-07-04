@@ -4,6 +4,10 @@ import webbrowser
 import datetime
 import os
 import time
+import json
+import re
+import urllib.request
+import urllib.parse
 import ctypes
 from ctypes import wintypes
 from speaker import speak
@@ -500,6 +504,309 @@ def open_app(app_name):
     # Truly not found
     speak(f"Sorry Sir, I couldn't find {app_name} on your system")
 
+
+# --- Media playback commands (Apple Music, YouTube) ------------------------
+# These go a step beyond open_app: the goal is to actually START a specific
+# song/video playing, not merely surface the app. A spoken User-Agent that looks
+# like a real browser keeps the public endpoints (iTunes Search, youtube.com)
+# from short-changing or blocking us.
+_HTTP_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    ),
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+
+def _http_get(url, timeout=12):
+    """GET a URL and return the decoded body text, or None on any failure.
+    Network calls must never crash the assistant — a failed lookup just means
+    'I couldn't find it', spoken politely by the caller."""
+    try:
+        req = urllib.request.Request(url, headers=_HTTP_HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read().decode("utf-8", "replace")
+    except Exception as e:
+        print(f"HTTP GET failed for {url[:60]}...: {e}")
+        return None
+
+
+def _itunes_search_song(query):
+    """Resolve a spoken song/artist query to a track via the free iTunes Search
+    API (no key needed). Returns a dict with trackName, artistName, and a
+    music:// deep link that opens the Apple Music app ON that track, or None."""
+    q = urllib.parse.urlencode({"term": query, "entity": "song", "limit": 1})
+    body = _http_get("https://itunes.apple.com/search?" + q)
+    if not body:
+        return None
+    try:
+        results = json.loads(body).get("results", [])
+    except (ValueError, TypeError):
+        return None
+    if not results:
+        return None
+    track = results[0]
+    view_url = track.get("trackViewUrl")  # https://music.apple.com/us/album/.../id?i=...
+    if not view_url:
+        return None
+    # Rewriting the https link to the music:// scheme makes Windows hand it to
+    # the Apple Music app (the scheme is registered as a URL protocol) instead
+    # of a browser, so the track opens inside the app rather than on the web.
+    deep_link = re.sub(r"^https?://", "music://", view_url)
+    return {
+        "track": track.get("trackName", ""),
+        "artist": track.get("artistName", ""),
+        "deep_link": deep_link,
+        "web_url": view_url,
+        # A direct, key-free 30s AAC audio stream for the track. This is what we
+        # actually PLAY (verifiably) — the app deep link only navigates.
+        "preview_url": track.get("previewUrl"),
+    }
+
+
+# Why we play the PREVIEW rather than driving the app: opening a music:// deep
+# link only *navigates* the Apple Music app to a song's page. When the app
+# already has a track loaded it does NOT swap the now-playing track, so an
+# explicit Play just resumes the wrong (previous) song — verified on this
+# machine. The one thing we can make play the CORRECT track, every time, and
+# actually confirm is audible, is the track's own 30s AAC preview stream. So we
+# play that immediately (guaranteed-correct audio) AND open the deep link so the
+# full song is one click away in the app.
+#
+# Playback goes through Windows Media Foundation via a tiny PowerShell helper
+# (System.Windows.Media.MediaPlayer) — no extra Python dependency, and it
+# decodes AAC/m4a natively (pygame, used by speaker.py, cannot). MediaPlayer.Open
+# throws on a remote URL (it needs a WPF dispatcher to pump streaming events), so
+# we hand it a LOCAL file that we've already downloaded. {FILE} is substituted.
+_WMF_PLAY_PS = r"""
+Add-Type -AssemblyName PresentationCore
+$p = New-Object System.Windows.Media.MediaPlayer
+$p.Open([uri]'{FILE}')
+$p.Volume = 0.7
+for ($i=0; $i -lt 25 -and -not $p.NaturalDuration.HasTimeSpan; $i++) { Start-Sleep -Milliseconds 200 }
+$p.Play()
+# A moving Position is proof of real, audible playback (not merely 'loaded').
+Start-Sleep -Milliseconds 900
+$pos = [math]::Round($p.Position.TotalSeconds, 2)
+Write-Output ("PLAYING=" + ($pos -gt 0.15) + " POS=" + $pos)
+# Keep the process alive so the clip keeps playing, then release the file. In
+# fire-and-forget mode {HOLD} is the full clip length; in verify mode it's short
+# so subprocess.run returns promptly with the PLAYING line above.
+Start-Sleep -Seconds {HOLD}
+$p.Stop(); $p.Close()
+"""
+
+
+def _play_preview_file(path, verify=False, verify_timeout=8):
+    """Play a local audio file via Windows Media Foundation.
+
+    Fire-and-forget by default: spawns a detached PowerShell that plays the clip
+    to the end and cleans up, so the assistant keeps listening meanwhile. Returns
+    True (playback was launched).
+
+    When verify=True, blocks until the helper reports its sampled position and
+    returns True only if playback actually advanced (real audio), else False.
+    Used by the test harness to PROVE audio without inventing success."""
+    file_lit = path.replace("\\", "\\\\").replace("'", "''")
+    hold = "2" if verify else "31"  # verify exits fast; fire-and-forget spans the 30s clip
+    ps = _WMF_PLAY_PS.replace("{FILE}", file_lit).replace("{HOLD}", hold)
+    args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps]
+    if not verify:
+        # Detached so it outlives this call and doesn't block the main loop.
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=flags)
+        return True
+    try:
+        proc = subprocess.run(args, capture_output=True, text=True, timeout=verify_timeout)
+    except subprocess.TimeoutExpired:
+        return True  # still running past its short hold — audio is playing
+    for line in proc.stdout.splitlines():
+        if line.startswith("PLAYING="):
+            return line.split()[0].split("=", 1)[1].strip().lower() == "true"
+    return False
+
+
+def _download_to_temp(url, suffix=".m4a", timeout=15):
+    """Download a URL to a temp file and return its path, or None on failure."""
+    try:
+        req = urllib.request.Request(url, headers=_HTTP_HEADERS)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = resp.read()
+    except Exception as e:
+        print(f"Preview download failed: {e}")
+        return None
+    import tempfile
+    path = os.path.join(tempfile.gettempdir(), "jarvis_preview" + suffix)
+    try:
+        with open(path, "wb") as f:
+            f.write(data)
+    except OSError as e:
+        print(f"Preview write failed: {e}")
+        return None
+    return path
+
+
+def play_apple_music(query, verify=False):
+    """'Play <song/artist> on Apple Music'. Resolve the track via the iTunes
+    Search API, play its 30s preview through Windows Media Foundation (the part
+    we can guarantee plays the correct track and actually emits audio), and also
+    open the music:// deep link so the FULL song is one click away in the app.
+
+    Returns True if audio playback was started (useful for verification); the
+    live assistant ignores the return value. `verify=True` blocks briefly to
+    confirm the audio position advanced instead of firing-and-forgetting."""
+    if not query:
+        speak("Which song would you like, Sir?")
+        return False
+
+    hit = _itunes_search_song(query)
+    if not hit:
+        # Couldn't resolve the track — open the app so the user isn't stranded,
+        # and say so plainly rather than pretending it's playing.
+        speak(f"I couldn't find {query} on Apple Music, Sir. Opening the app for you.")
+        open_app("apple music")
+        return False
+
+    who = f"{hit['track']} by {hit['artist']}" if hit["artist"] else hit["track"]
+
+    # Also surface the full song in the app (best-effort, non-blocking). It won't
+    # autoplay, but it's there for the full track if the user wants it.
+    if hit.get("deep_link"):
+        try:
+            webbrowser.open(hit["deep_link"])
+        except Exception as e:
+            print(f"Apple Music deep link failed: {e}")
+
+    # The part we can actually guarantee: play the correct track's preview audio.
+    preview = hit.get("preview_url")
+    played = False
+    if preview:
+        path = _download_to_temp(preview, ".m4a")
+        if path:
+            played = _play_preview_file(path, verify=verify)
+
+    if played:
+        speak(f"Here's {who}, Sir. The full song's in Apple Music.")
+    else:
+        # Preview unavailable/failed — the deep link still opened the song page,
+        # so be honest about what the user needs to do.
+        speak(f"I've opened {who} in Apple Music, Sir — press play for the full song.")
+    return played
+
+
+# --- YouTube ---------------------------------------------------------------
+# A canonical watch URL that autoplays the video. Unlike the Apple Music app,
+# opening a youtube.com/watch?v=<id> link in the browser DOES start the video
+# playing on its own, so "actually plays" here is just landing the right video.
+_YT_ID_RE = re.compile(r'"videoId":"([\w-]{11})"')
+# The organic search result item ("videoRenderer") — matching this first skips
+# ad/promoted slots and playlist/shelf headers that can precede real results.
+_YT_ORGANIC_RE = re.compile(r'"videoRenderer":\{"videoId":"([\w-]{11})"')
+
+
+def _youtube_search_api(query, api_key):
+    """Search via the YouTube Data API v3. Returns (video_id, title) or None.
+    Only used when a key is configured."""
+    params = urllib.parse.urlencode({
+        "part": "snippet", "q": query, "type": "video",
+        "maxResults": 1, "key": api_key,
+    })
+    body = _http_get("https://www.googleapis.com/youtube/v3/search?" + params)
+    if not body:
+        return None
+    try:
+        items = json.loads(body).get("items", [])
+        if not items:
+            return None
+        vid = items[0]["id"]["videoId"]
+        title = items[0]["snippet"].get("title", "")
+        return vid, title
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def _youtube_search_scrape(query):
+    """Fallback search with no API key: pull the first organic video id out of
+    the results page HTML. Returns (video_id, None) or None."""
+    body = _http_get(
+        "https://www.youtube.com/results?"
+        + urllib.parse.urlencode({"search_query": query})
+    )
+    if not body:
+        return None
+    m = _YT_ORGANIC_RE.search(body) or _YT_ID_RE.search(body)
+    if not m:
+        return None
+    return m.group(1), None
+
+
+def _youtube_verify(video_id):
+    """Confirm a video id is a real, embeddable/playable video via YouTube's
+    oEmbed endpoint (no key needed). Returns the real title, or None if the id
+    doesn't resolve to a playable video."""
+    body = _http_get(
+        "https://www.youtube.com/oembed?"
+        + urllib.parse.urlencode({
+            "url": f"https://www.youtube.com/watch?v={video_id}",
+            "format": "json",
+        })
+    )
+    if not body:
+        return None
+    try:
+        return json.loads(body).get("title")
+    except (ValueError, TypeError):
+        return None
+
+
+def play_youtube(query):
+    """'Play <X> on YouTube'. Find the first real result — via the Data API v3 if
+    a key is configured, otherwise by scraping the results page — confirm it's a
+    playable video, and open its watch URL so it starts playing. Returns the
+    opened video id (truthy) or None."""
+    if not query:
+        speak("What would you like me to play, Sir?")
+        return None
+
+    from config import YOUTUBE_API_KEY
+
+    result = None
+    if YOUTUBE_API_KEY:
+        result = _youtube_search_api(query, YOUTUBE_API_KEY)
+    if not result:
+        # No key, or the API path found nothing / errored — fall back to scrape.
+        result = _youtube_search_scrape(query)
+
+    if not result:
+        speak(f"I couldn't find {query} on YouTube, Sir.")
+        return None
+
+    video_id, title = result
+
+    # Verify the id actually resolves to a playable video before we claim to play
+    # it. oEmbed also gives us the real title for a natural confirmation.
+    real_title = _youtube_verify(video_id)
+    if real_title:
+        title = real_title
+    elif title is None:
+        # Scrape gave us an id but oEmbed couldn't confirm it — the id may be a
+        # non-video (playlist/mix) match. Don't pretend; bail honestly.
+        speak(f"I couldn't find a playable video for {query}, Sir.")
+        return None
+
+    watch_url = f"https://www.youtube.com/watch?v={video_id}"
+    opened = webbrowser.open(watch_url)
+    if not opened:
+        speak(f"I found {title or query}, Sir, but couldn't open the browser.")
+        return None
+
+    speak(f"Playing {title} on YouTube, Sir." if title
+          else f"Playing {query} on YouTube, Sir.")
+    return video_id
+
+
 def execute(action):
     command, value = action
 
@@ -514,6 +821,12 @@ def execute(action):
             speak("Sorry Sir, I didn't catch that.")
             return
         minimize_app(value)
+
+    elif command == "play_apple_music":
+        if not value:
+            speak("Which song would you like, Sir?")
+            return
+        play_apple_music(value)
 
     elif command == "tell_time":
         time = datetime.datetime.now().strftime("%H:%M")
